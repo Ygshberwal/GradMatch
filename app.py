@@ -125,6 +125,11 @@ def profile():
  c=db();p=c.execute('SELECT * FROM profiles WHERE user_id=?',(session['uid'],)).fetchone()
  if request.method=='POST':
   resume=p['resume_text'];path=p['resume_path'];f=request.files.get('resume')
+  if request.form.get('remove_resume'):
+   if path:
+    try:(Path(app.config['UPLOAD_FOLDER'])/path).unlink(missing_ok=True)
+    except OSError:pass
+   path=None;resume=''
   if f and f.filename:
    ext=Path(f.filename).suffix.lower()
    if ext not in ('.pdf','.docx'):flash('Resume must be PDF or DOCX.');return redirect(url_for('profile'))
@@ -141,7 +146,7 @@ def profile():
    except Exception as e:flash('Could not extract resume: '+str(e));return redirect(url_for('profile'))
   roles=[x.strip() for x in request.form.get('roles','').split(',') if x.strip()];markets=[x.strip() for x in request.form.get('markets','').split(',') if x.strip()];locations=[x.strip() for x in request.form.get('locations','').split(',') if x.strip()];employment=request.form.getlist('employment');experience=request.form.get('experience','')
   ph=hashlib.sha256((resume+experience+json.dumps(roles)+json.dumps(markets)+json.dumps(locations)+json.dumps(employment)).encode()).hexdigest()
-  c.execute('UPDATE profiles SET experience=?,roles=?,markets=?,locations=?,employment=?,resume_path=?,resume_text=?,profile_hash=? WHERE user_id=?',(experience,json.dumps(roles),json.dumps(markets),json.dumps(locations),json.dumps(employment),path,resume,ph,session['uid']));c.commit();flash('Profile saved. Run discovery to find matches.');return redirect(url_for('jobs'))
+  c.execute('UPDATE profiles SET experience=?,roles=?,markets=?,locations=?,employment=?,resume_path=?,resume_text=?,profile_hash=? WHERE user_id=?',(experience,json.dumps(roles),json.dumps(markets),json.dumps(locations),json.dumps(employment),path,resume,ph,session['uid']));c.commit();flash('Profile saved. Run discovery to find matches.');return redirect(url_for('profile'))
  return render_template('profile.html',p=p)
 @app.route('/jobs')
 @required
