@@ -27,11 +27,14 @@ def close_db(e=None):
  if c:c.close()
 def init_db():
  c=db(); c.executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,email TEXT UNIQUE,password TEXT,created TEXT);
- CREATE TABLE IF NOT EXISTS profiles(user_id INTEGER PRIMARY KEY REFERENCES users(id),experience TEXT DEFAULT '',roles TEXT DEFAULT '[]',markets TEXT DEFAULT '[]',locations TEXT DEFAULT '[]',employment TEXT DEFAULT '[]',resume_path TEXT,resume_text TEXT DEFAULT '',profile_hash TEXT DEFAULT '',last_sync TEXT);
+ CREATE TABLE IF NOT EXISTS profiles(user_id INTEGER PRIMARY KEY REFERENCES users(id),experience TEXT DEFAULT '',roles TEXT DEFAULT '[]',markets TEXT DEFAULT '[]',locations TEXT DEFAULT '[]',employment TEXT DEFAULT '[]',additional_preferences TEXT DEFAULT '',resume_path TEXT,resume_text TEXT DEFAULT '',profile_hash TEXT DEFAULT '',last_sync TEXT);
  CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY,key TEXT UNIQUE,company TEXT,title TEXT,location TEXT,salary TEXT,posted TEXT,age TEXT,employment TEXT,market TEXT,apply_url TEXT,source_url TEXT,description TEXT,first_seen TEXT,last_seen TEXT,last_verified TEXT,status TEXT DEFAULT 'open');
  CREATE TABLE IF NOT EXISTS matches(user_id INTEGER,job_id INTEGER,score INTEGER,category TEXT,why TEXT,skills TEXT,missing TEXT,concerns TEXT,job_hash TEXT,profile_hash TEXT,PRIMARY KEY(user_id,job_id));
  CREATE TABLE IF NOT EXISTS applications(user_id INTEGER,job_id INTEGER,status TEXT DEFAULT 'Interested',saved INTEGER DEFAULT 0,notes TEXT DEFAULT '',follow_up TEXT,PRIMARY KEY(user_id,job_id));
- CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY,started TEXT,finished TEXT,status TEXT,error TEXT,job_count INTEGER DEFAULT 0);'''); c.commit()
+ CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY,started TEXT,finished TEXT,status TEXT,error TEXT,job_count INTEGER DEFAULT 0);''')
+ columns={row['name'] for row in c.execute('PRAGMA table_info(profiles)')}
+ if 'additional_preferences' not in columns:c.execute("ALTER TABLE profiles ADD COLUMN additional_preferences TEXT DEFAULT ''")
+ c.commit()
 @app.before_request
 def setup():init_db()
 def required(fn):
@@ -72,16 +75,21 @@ def has_known_blocker(concerns):
  return any(marker in text for marker in markers)
 def deterministic(resume,job,profile):
  roles=' '.join(json.loads(profile['roles'])); body=norm(resume); title=norm(job['title']); terms=[x for x in ['python','java','javascript','typescript','react','sql','aws','machine learning','node','backend','frontend','data'] if x in body and x in norm(job['title']+' '+(job.get('description') or ''))]
- score=min(89,55+12*len(set(terms))); locations=json.loads(profile['locations']); locmatch=not locations or any(norm(x) in norm(job['location']) for x in locations) or 'remote' in norm(job['location'])
+ preferences=profile['additional_preferences'] if 'additional_preferences' in profile.keys() else ''
+ job_context=norm(' '.join(str(job.get(k) or '') for k in ['company','title','location','description']))
+ preference_terms={word for word in norm(preferences).split() if len(word)>3 and word not in {'prefer','would','could','should','target','company','location','relocate','relocation','remote','hybrid','onsite','work','jobs','role','roles','willing','open','based'}}
+ preference_hits=sorted(preference_terms & set(job_context.split()))
+ score=min(95,55+12*len(set(terms))+min(12,4*len(preference_hits))); locations=json.loads(profile['locations']);locmatch=not locations or any(norm(x) in norm(job['location']) for x in locations) or 'remote' in norm(job['location']) or any(norm(x) in norm(job['location']) for x in preference_terms if x in {'relocate','relocation'})
  if not locmatch:score-=18
- why='Role/profile alignment: '+(', '.join(terms) if terms else ('title aligns with desired role' if any(w in title for w in norm(roles).split()) else 'limited direct evidence'))+'. '+('Location aligns.' if locmatch else 'Location may not match preferences.')
+ why='Role/profile alignment: '+(', '.join(terms) if terms else ('title aligns with desired role' if any(w in title for w in norm(roles).split()) else 'limited direct evidence'))+'. '+(('Additional preference overlap: '+', '.join(preference_hits)+'. ') if preference_hits else '')+('Location aligns.' if locmatch else 'Location may not match preferences.')
  return max(score,0),terms,[],['Job description not provided; eligibility needs manual review'],why
 def analyze(resume,job,profile):
  key=os.getenv('AI_API_KEY');base=os.getenv('AI_BASE_URL','https://api.openai.com/v1').rstrip('/')
  if key:
   try:
-   payload={'candidate':{'resume':resume[:12000],'experience':profile['experience'],'roles':json.loads(profile['roles']),'markets':json.loads(profile['markets'])},'job':dict(job)}
-   r=requests.post(base+'/chat/completions',headers={'Authorization':'Bearer '+key},json={'model':os.getenv('AI_MODEL','gpt-4o-mini'),'response_format':{'type':'json_object'},'messages':[{'role':'system','content':'Return JSON only: score integer 0-100, why string, skills array, missing array, concerns array. Do not infer absent facts. Flag unknown eligibility.'},{'role':'user','content':json.dumps(payload)}]},timeout=40);r.raise_for_status();d=json.loads(r.json()['choices'][0]['message']['content']);score=max(0,min(100,int(d['score'])));skills=d.get('skills',[]);missing=d.get('missing',[]);concerns=d.get('concerns',[]);why=d.get('why','')
+   payload={'candidate':{'resume':resume[:12000],'experience':profile['experience'],'roles':json.loads(profile['roles']),'markets':json.loads(profile['markets']),'additional_preferences':profile['additional_preferences'] if 'additional_preferences' in profile.keys() else ''},'job':dict(job)}
+   instruction='Return JSON only: score integer 0-100, why string, skills array, missing array, concerns array. Compare the candidate with the role and the additional preferences, including target companies, location/relocation flexibility, and work-mode constraints. Do not infer absent facts or treat unknown eligibility as confirmed. Flag unknown eligibility for manual review.'
+   r=requests.post(base+'/chat/completions',headers={'Authorization':'Bearer '+key},json={'model':os.getenv('AI_MODEL','gpt-4o-mini'),'response_format':{'type':'json_object'},'messages':[{'role':'system','content':instruction},{'role':'user','content':json.dumps(payload)}]},timeout=40);r.raise_for_status();d=json.loads(r.json()['choices'][0]['message']['content']);score=max(0,min(100,int(d['score'])));skills=d.get('skills',[]);missing=d.get('missing',[]);concerns=d.get('concerns',[]);why=d.get('why','')
   except Exception:score,skills,missing,concerns,why=deterministic(resume,job,profile)
  else:score,skills,missing,concerns,why=deterministic(resume,job,profile)
  return score,'Strong' if score>=70 and not has_known_blocker(concerns) else 'Potential',str(why),json.dumps(skills),json.dumps(missing),json.dumps(concerns)
@@ -155,9 +163,9 @@ def profile():
      from docx import Document
      resume='\n'.join(x.text for x in Document(io.BytesIO((d/name).read_bytes())).paragraphs)
    except Exception as e:flash('Could not extract resume: '+str(e));return redirect(url_for('profile'))
-  roles=[x.strip() for x in request.form.get('roles','').split(',') if x.strip()];markets=[x.strip() for x in request.form.get('markets','').split(',') if x.strip()];locations=[x.strip() for x in request.form.get('locations','').split(',') if x.strip()];employment=request.form.getlist('employment');experience=request.form.get('experience','')
-  ph=hashlib.sha256((resume+experience+json.dumps(roles)+json.dumps(markets)+json.dumps(locations)+json.dumps(employment)).encode()).hexdigest()
-  c.execute('UPDATE profiles SET experience=?,roles=?,markets=?,locations=?,employment=?,resume_path=?,resume_text=?,profile_hash=? WHERE user_id=?',(experience,json.dumps(roles),json.dumps(markets),json.dumps(locations),json.dumps(employment),path,resume,ph,session['uid']));c.commit();flash('Profile saved. Run discovery to find matches.');return redirect(url_for('profile'))
+  roles=[x.strip() for x in request.form.get('roles','').split(',') if x.strip()];markets=[x.strip() for x in request.form.get('markets','').split(',') if x.strip()];locations=[x.strip() for x in request.form.get('locations','').split(',') if x.strip()];employment=request.form.getlist('employment');experience=request.form.get('experience','');additional_preferences=request.form.get('additional_preferences','').strip()
+  ph=hashlib.sha256((resume+experience+json.dumps(roles)+json.dumps(markets)+json.dumps(locations)+json.dumps(employment)+additional_preferences).encode()).hexdigest()
+  c.execute('UPDATE profiles SET experience=?,roles=?,markets=?,locations=?,employment=?,additional_preferences=?,resume_path=?,resume_text=?,profile_hash=? WHERE user_id=?',(experience,json.dumps(roles),json.dumps(markets),json.dumps(locations),json.dumps(employment),additional_preferences,path,resume,ph,session['uid']));c.commit();flash('Profile saved. Run discovery to find matches.');return redirect(url_for('profile'))
  return render_template('profile.html',p=p)
 @app.route('/jobs')
 @required
@@ -184,7 +192,10 @@ def applications():return redirect(url_for('jobs',status=request.args.get('statu
 def update_application(jobid):
  c=db()
  if not c.execute('SELECT 1 FROM matches WHERE user_id=? AND job_id=?',(session['uid'],jobid)).fetchone():abort(404)
- c.execute('UPDATE applications SET status=?,saved=?,notes=?,follow_up=? WHERE user_id=? AND job_id=?',(request.form.get('status','Interested'),int(bool(request.form.get('saved'))),request.form.get('notes',''),request.form.get('follow_up') or None,session['uid'],jobid));c.commit();return redirect(request.referrer or url_for('jobs'))
+ current=c.execute('SELECT * FROM applications WHERE user_id=? AND job_id=?',(session['uid'],jobid)).fetchone()
+ c.execute('UPDATE applications SET status=?,saved=?,notes=?,follow_up=? WHERE user_id=? AND job_id=?',(request.form.get('status',current['status']),int(bool(request.form['saved'])) if 'saved' in request.form else current['saved'],request.form.get('notes',current['notes']),request.form.get('follow_up',current['follow_up']),session['uid'],jobid));c.commit()
+ if request.headers.get('X-Requested-With')=='XMLHttpRequest':return jsonify(ok=True,status=request.form.get('status',current['status']))
+ return redirect(request.referrer or url_for('jobs'))
 @app.post('/discover')
 @required
 def discover():
